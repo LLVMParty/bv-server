@@ -12,6 +12,7 @@ rumba-core.workspace = true
 bv-smtlib.workspace = true
 bv-wire.workspace = true
 blake3.workspace = true
+reqwest.workspace = true
 rusqlite.workspace = true
 z3.workspace = true
 

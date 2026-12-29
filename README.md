@@ -13,7 +13,7 @@ It targets projects where client projects need bit-vector queries but should avo
 ## Backends
 
 - Solve and optimize: [`z3`](https://docs.rs/z3/latest/z3/), [`binbit`](https://github.com/bint-disasm/binbit), and the standalone `qfbvsmtrs` crate.
-- Simplify: [Rumba](https://github.com/thalium/rumba) for supported 64-bit-or-smaller MBA expression islands.
+- Simplify: [Rumba](https://github.com/thalium/rumba) for supported 64-bit-or-smaller MBA expression islands, optionally chained with a local or remote VibeSynth HTTP/HTTPS service (`BV_SERVER_VIBESYNTH_URL` + optional `BV_SERVER_VIBESYNTH_API_KEY`, supporting up to 128-bit arithmetic, shifts, rotates, extracts/concats/extends, comparisons, `ite`, and polynomial/ARX MBAs with independent `mba_proof` verification over pooled persistent keep-alive connections).
 - Text compatibility: SMT-LIB `QF_BV` scripts are parsed into the same binary IR used by binary clients.
 
 The binary protocol is the main API. SMT-LIB support exists for tooling compatibility and test reuse.

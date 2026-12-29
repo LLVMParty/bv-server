@@ -17,6 +17,7 @@ pub mod rumba_backend;
 pub mod server;
 pub mod smt2;
 pub mod smtlib;
+pub mod vibesynth_backend;
 pub mod z3_backend;
 
 pub use backend::{Backend, CancellationToken, QueryResult, QueryStatus, SolveContext};
@@ -36,4 +37,5 @@ pub use rumba_backend::RumbaBackend;
 pub use server::{dispatch_payload, dispatch_payload_with_cache, serve_tcp, ServerConfig};
 pub use smt2::{request_to_smt2, Smt2Script, Smt2Variable};
 pub use smtlib::{handle_text_frame, parse_smtlib_script, TextQuery, WireSmtLibSink};
+pub use vibesynth_backend::{ChainedSimplifyBackend, VibeSynthBackend, VibeSynthConfig};
 pub use z3_backend::Z3Backend;

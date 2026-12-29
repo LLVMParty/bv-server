@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use bv_server::{
     default_legacy_recording_tree, init_recording, migrate_recording_tree, recording_db_path,
-    serve_tcp, BinbitBackend, CommandRouterBackend, QfbvsmtrsBackend, RacingBackend, RumbaBackend,
-    ServerConfig, Z3Backend,
+    serve_tcp, Backend, BinbitBackend, ChainedSimplifyBackend, CommandRouterBackend,
+    QfbvsmtrsBackend, RacingBackend, RumbaBackend, ServerConfig, VibeSynthBackend, Z3Backend,
 };
 
 fn main() -> std::io::Result<()> {
@@ -23,9 +23,30 @@ fn main() -> std::io::Result<()> {
         ])
         .with_default_budget_ms(30_000),
     );
-    let backend = Arc::new(CommandRouterBackend::new(Arc::new(RumbaBackend), solver));
+    let (simplifier, simplifier_desc): (Arc<dyn Backend>, String) =
+        if let Some(gs) = VibeSynthBackend::from_env() {
+            let auth_tag = if gs.config().api_key.is_some() {
+                ", api_key=configured"
+            } else {
+                ""
+            };
+            let desc = format!(
+                "rumba + vibesynth simplifier ({}{auth_tag})",
+                gs.config().endpoint_url
+            );
+            (
+                Arc::new(ChainedSimplifyBackend::new(
+                    Arc::new(RumbaBackend),
+                    Arc::new(gs),
+                )),
+                desc,
+            )
+        } else {
+            (Arc::new(RumbaBackend), "rumba simplifier".to_owned())
+        };
+    let backend = Arc::new(CommandRouterBackend::new(simplifier, solver));
     eprintln!(
-        "bv-server listening on {addr} with rumba simplifier + racing solver (z3 crate + binbit + qfbvsmtrs)"
+        "bv-server listening on {addr} with {simplifier_desc} + racing solver (z3 crate + binbit + qfbvsmtrs)"
     );
     init_recording();
     serve_tcp(addr, ServerConfig::new(backend))

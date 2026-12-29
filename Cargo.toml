@@ -25,6 +25,7 @@ bv-wire = { path = "crates/bv-wire" }
 binbit = { git = "https://github.com/bint-disasm/binbit", rev = "b4996145c06f39ce5bbc79a959975d7d20b6cf5e" }
 blake3 = "1"
 dashu = { version = "0.4.2", features = ["num-traits"] }
+reqwest = { version = "0.12.22", default-features = false, features = ["blocking", "rustls-tls"] }
 rumba-core = "1.0.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
 splr = "0.17.2"

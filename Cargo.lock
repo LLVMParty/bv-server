@@ -213,6 +213,7 @@ dependencies = [
  "bv-smtlib",
  "bv-wire",
  "qfbvsmtrs",
+ "reqwest",
  "rumba-core",
  "rusqlite",
  "z3",
