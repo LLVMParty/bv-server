@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::Result;
 use crate::ir::{NodeKind, Sort, TermId};
@@ -17,8 +17,14 @@ pub(in crate::solver) fn has_polynomial_definition_contradiction(query: &Query) 
         return Ok(false);
     }
     let mut raw_definitions = HashMap::<TermId, Option<TermId>>::new();
+    let mut visited_defs = HashSet::new();
     for assertion in &query.assertions {
-        collect_bv_var_definitions(query, assertion.root, &mut raw_definitions)?;
+        collect_bv_var_definitions(
+            query,
+            assertion.root,
+            &mut raw_definitions,
+            &mut visited_defs,
+        )?;
     }
     let definitions = raw_definitions
         .into_iter()
@@ -29,6 +35,7 @@ pub(in crate::solver) fn has_polynomial_definition_contradiction(query: &Query) 
     }
     let pack_definitions = collect_polynomial_pack_definitions(query, &definitions)?;
     let mut union = TermUnion::default();
+    let mut visited_equiv = HashSet::new();
     for assertion in &query.assertions {
         collect_polynomial_equivalences(
             query,
@@ -36,6 +43,7 @@ pub(in crate::solver) fn has_polynomial_definition_contradiction(query: &Query) 
             &definitions,
             &pack_definitions,
             &mut union,
+            &mut visited_equiv,
         )?;
     }
     let mut canonical = HashMap::new();
@@ -48,8 +56,12 @@ pub(in crate::solver) fn has_polynomial_definition_contradiction(query: &Query) 
     }
 
     let mut constants = HashMap::<TermId, u64>::new();
+    let mut poly_memo = HashMap::<TermId, Option<BvPolynomial>>::new();
     for _ in 0..16 {
         let mut changed = false;
+        let mut visited_fact = HashSet::new();
+        let mut visited_const = HashSet::new();
+        let mut eval_cache = PolyEvalCache::default();
         for assertion in &query.assertions {
             let (contradiction, fact_changed) = infer_asserted_polynomial_fact(
                 query,
@@ -57,32 +69,51 @@ pub(in crate::solver) fn has_polynomial_definition_contradiction(query: &Query) 
                 &definitions,
                 &canonical,
                 &mut constants,
+                &mut visited_fact,
+                &mut eval_cache,
+                &mut poly_memo,
             )?;
             if contradiction {
                 return Ok(true);
             }
             changed |= fact_changed;
+            if fact_changed {
+                eval_cache.clear();
+            }
             let (contradiction, const_changed) = infer_bv_const_definition(
                 query,
                 assertion.root,
                 &definitions,
                 &canonical,
                 &mut constants,
+                &mut visited_const,
+                &mut eval_cache,
             )?;
             if contradiction {
                 return Ok(true);
             }
             changed |= const_changed;
+            if const_changed {
+                eval_cache.clear();
+            }
         }
         if !changed {
             break;
         }
     }
 
+    let mut eval_cache = PolyEvalCache::default();
     query.assertions.iter().try_fold(false, |found, assertion| {
         Ok(found
-            || eval_polynomial_bool(query, assertion.root, &definitions, &canonical, &constants)?
-                == Some(false))
+            || eval_polynomial_bool(
+                query,
+                assertion.root,
+                &definitions,
+                &canonical,
+                &constants,
+                &mut eval_cache,
+                &mut poly_memo,
+            )? == Some(false))
     })
 }
 
@@ -90,15 +121,16 @@ fn collect_bv_var_definitions(
     query: &Query,
     term: TermId,
     out: &mut HashMap<TermId, Option<TermId>>,
+    visited: &mut HashSet<TermId>,
 ) -> Result<()> {
     match &query.arena.node(term)?.kind {
         NodeKind::BvEq(a, b) => {
             record_bv_var_definition(query, *a, *b, out)?;
             record_bv_var_definition(query, *b, *a, out)?;
         }
-        NodeKind::BoolAnd(a, b) => {
-            collect_bv_var_definitions(query, *a, out)?;
-            collect_bv_var_definitions(query, *b, out)?;
+        NodeKind::BoolAnd(a, b) if visited.insert(term) => {
+            collect_bv_var_definitions(query, *a, out, visited)?;
+            collect_bv_var_definitions(query, *b, out, visited)?;
         }
         _ => {}
     }
@@ -198,14 +230,23 @@ fn collect_polynomial_equivalences(
     definitions: &HashMap<TermId, TermId>,
     packs: &HashMap<TermId, PolynomialPackDefinition>,
     union: &mut TermUnion,
+    visited: &mut HashSet<TermId>,
 ) -> Result<()> {
     match &query.arena.node(term)?.kind {
-        NodeKind::BoolAnd(a, b) => {
-            collect_polynomial_equivalences(query, *a, definitions, packs, union)?;
-            collect_polynomial_equivalences(query, *b, definitions, packs, union)?;
+        NodeKind::BoolAnd(a, b) if visited.insert(term) => {
+            collect_polynomial_equivalences(query, *a, definitions, packs, union, visited)?;
+            collect_polynomial_equivalences(query, *b, definitions, packs, union, visited)?;
         }
         NodeKind::BvEq(a, b) => {
-            union_polynomial_equal_terms(query, *a, *b, definitions, packs, union)?;
+            union_polynomial_equal_terms(
+                query,
+                *a,
+                *b,
+                definitions,
+                packs,
+                union,
+                &mut HashSet::new(),
+            )?;
         }
         _ => {}
     }
@@ -219,7 +260,12 @@ fn union_polynomial_equal_terms(
     definitions: &HashMap<TermId, TermId>,
     packs: &HashMap<TermId, PolynomialPackDefinition>,
     union: &mut TermUnion,
+    seen_pairs: &mut HashSet<(TermId, TermId)>,
 ) -> Result<()> {
+    let pair = if a <= b { (a, b) } else { (b, a) };
+    if !seen_pairs.insert(pair) {
+        return Ok(());
+    }
     if query.arena.sort(a)? == query.arena.sort(b)?
         && matches!(query.arena.node(a)?.kind, NodeKind::BvVar { .. })
         && matches!(query.arena.node(b)?.kind, NodeKind::BvVar { .. })
@@ -237,7 +283,15 @@ fn union_polynomial_equal_terms(
         }
     }
     if let (Some(&left_def), Some(&right_def)) = (definitions.get(&a), definitions.get(&b)) {
-        union_polynomial_equal_terms(query, left_def, right_def, definitions, packs, union)?;
+        union_polynomial_equal_terms(
+            query,
+            left_def,
+            right_def,
+            definitions,
+            packs,
+            union,
+            seen_pairs,
+        )?;
     }
     Ok(())
 }
@@ -266,27 +320,89 @@ fn canonical_polynomial_term(canonical: &HashMap<TermId, TermId>, term: TermId) 
     canonical.get(&term).copied().unwrap_or(term)
 }
 
+#[derive(Default)]
+struct PolyEvalCache {
+    bool_memo: HashMap<TermId, Option<bool>>,
+    bv_memo: HashMap<TermId, Option<u64>>,
+    visiting_bool: HashSet<TermId>,
+    visiting_bv: HashSet<TermId>,
+}
+
+impl PolyEvalCache {
+    fn clear(&mut self) {
+        self.bool_memo.clear();
+        self.bv_memo.clear();
+        self.visiting_bool.clear();
+        self.visiting_bv.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn infer_asserted_polynomial_fact(
     query: &Query,
     term: TermId,
     definitions: &HashMap<TermId, TermId>,
     canonical: &HashMap<TermId, TermId>,
     constants: &mut HashMap<TermId, u64>,
+    visited: &mut HashSet<TermId>,
+    cache: &mut PolyEvalCache,
+    poly_memo: &mut HashMap<TermId, Option<BvPolynomial>>,
 ) -> Result<(bool, bool)> {
     match &query.arena.node(term)?.kind {
         NodeKind::BoolAnd(a, b) => {
-            let (left_contradiction, left_changed) =
-                infer_asserted_polynomial_fact(query, *a, definitions, canonical, constants)?;
-            let (right_contradiction, right_changed) =
-                infer_asserted_polynomial_fact(query, *b, definitions, canonical, constants)?;
+            if !visited.insert(term) {
+                return Ok((false, false));
+            }
+            let (left_contradiction, left_changed) = infer_asserted_polynomial_fact(
+                query,
+                *a,
+                definitions,
+                canonical,
+                constants,
+                visited,
+                cache,
+                poly_memo,
+            )?;
+            if left_changed {
+                cache.clear();
+            }
+            let (right_contradiction, right_changed) = infer_asserted_polynomial_fact(
+                query,
+                *b,
+                definitions,
+                canonical,
+                constants,
+                visited,
+                cache,
+                poly_memo,
+            )?;
+            if right_changed {
+                cache.clear();
+            }
             Ok((
                 left_contradiction || right_contradiction,
                 left_changed || right_changed,
             ))
         }
         NodeKind::BoolEq(a, b) => {
-            let left = eval_polynomial_bool(query, *a, definitions, canonical, constants)?;
-            let right = eval_polynomial_bool(query, *b, definitions, canonical, constants)?;
+            let left = eval_polynomial_bool(
+                query,
+                *a,
+                definitions,
+                canonical,
+                constants,
+                cache,
+                poly_memo,
+            )?;
+            let right = eval_polynomial_bool(
+                query,
+                *b,
+                definitions,
+                canonical,
+                constants,
+                cache,
+                poly_memo,
+            )?;
             if matches!((left, right), (Some(l), Some(r)) if l != r) {
                 return Ok((true, false));
             }
@@ -313,7 +429,15 @@ fn infer_asserted_polynomial_fact(
             Ok((false, false))
         }
         _ => Ok((
-            eval_polynomial_bool(query, term, definitions, canonical, constants)? == Some(false),
+            eval_polynomial_bool(
+                query,
+                term,
+                definitions,
+                canonical,
+                constants,
+                cache,
+                poly_memo,
+            )? == Some(false),
             false,
         )),
     }
@@ -325,13 +449,38 @@ fn infer_bv_const_definition(
     definitions: &HashMap<TermId, TermId>,
     canonical: &HashMap<TermId, TermId>,
     constants: &mut HashMap<TermId, u64>,
+    visited: &mut HashSet<TermId>,
+    cache: &mut PolyEvalCache,
 ) -> Result<(bool, bool)> {
     match &query.arena.node(term)?.kind {
         NodeKind::BoolAnd(a, b) => {
-            let (left_contradiction, left_changed) =
-                infer_bv_const_definition(query, *a, definitions, canonical, constants)?;
-            let (right_contradiction, right_changed) =
-                infer_bv_const_definition(query, *b, definitions, canonical, constants)?;
+            if !visited.insert(term) {
+                return Ok((false, false));
+            }
+            let (left_contradiction, left_changed) = infer_bv_const_definition(
+                query,
+                *a,
+                definitions,
+                canonical,
+                constants,
+                visited,
+                cache,
+            )?;
+            if left_changed {
+                cache.clear();
+            }
+            let (right_contradiction, right_changed) = infer_bv_const_definition(
+                query,
+                *b,
+                definitions,
+                canonical,
+                constants,
+                visited,
+                cache,
+            )?;
+            if right_changed {
+                cache.clear();
+            }
             Ok((
                 left_contradiction || right_contradiction,
                 left_changed || right_changed,
@@ -339,7 +488,7 @@ fn infer_bv_const_definition(
         }
         NodeKind::BvEq(a, b) => {
             if let Some((var, value)) =
-                bv_var_const_from_terms(query, *a, *b, definitions, canonical, constants)?
+                bv_var_const_from_terms(query, *a, *b, definitions, canonical, constants, cache)?
             {
                 return Ok(assign_polynomial_const(canonical, constants, var, value));
             }
@@ -372,16 +521,19 @@ fn bv_var_const_from_terms(
     definitions: &HashMap<TermId, TermId>,
     canonical: &HashMap<TermId, TermId>,
     constants: &HashMap<TermId, u64>,
+    cache: &mut PolyEvalCache,
 ) -> Result<Option<(TermId, u64)>> {
     if matches!(query.arena.node(a)?.kind, NodeKind::BvVar { .. }) {
-        if let Some(value) = eval_polynomial_bv_const(query, b, definitions, canonical, constants)?
+        if let Some(value) =
+            eval_polynomial_bv_const(query, b, definitions, canonical, constants, cache)?
         {
             let width = query.arena.expect_bv(a, "polynomial const var")?;
             return Ok(Some((a, value & mask_for_width(width))));
         }
     }
     if matches!(query.arena.node(b)?.kind, NodeKind::BvVar { .. }) {
-        if let Some(value) = eval_polynomial_bv_const(query, a, definitions, canonical, constants)?
+        if let Some(value) =
+            eval_polynomial_bv_const(query, a, definitions, canonical, constants, cache)?
         {
             let width = query.arena.expect_bv(b, "polynomial const var")?;
             return Ok(Some((b, value & mask_for_width(width))));
@@ -390,7 +542,7 @@ fn bv_var_const_from_terms(
     if let Some((var, extra)) = zero_extend_child_with_extra(query, a)? {
         if matches!(query.arena.node(var)?.kind, NodeKind::BvVar { .. }) {
             if let Some(value) =
-                eval_polynomial_bv_const(query, b, definitions, canonical, constants)?
+                eval_polynomial_bv_const(query, b, definitions, canonical, constants, cache)?
             {
                 let width = query
                     .arena
@@ -404,7 +556,7 @@ fn bv_var_const_from_terms(
     if let Some((var, extra)) = zero_extend_child_with_extra(query, b)? {
         if matches!(query.arena.node(var)?.kind, NodeKind::BvVar { .. }) {
             if let Some(value) =
-                eval_polynomial_bv_const(query, a, definitions, canonical, constants)?
+                eval_polynomial_bv_const(query, a, definitions, canonical, constants, cache)?
             {
                 let width = query
                     .arena
@@ -452,51 +604,140 @@ fn eval_polynomial_bool(
     definitions: &HashMap<TermId, TermId>,
     canonical: &HashMap<TermId, TermId>,
     constants: &HashMap<TermId, u64>,
+    cache: &mut PolyEvalCache,
+    poly_memo: &mut HashMap<TermId, Option<BvPolynomial>>,
 ) -> Result<Option<bool>> {
-    Ok(match &query.arena.node(term)?.kind {
+    if let Some(cached) = cache.bool_memo.get(&term) {
+        return Ok(*cached);
+    }
+    if !cache.visiting_bool.insert(term) {
+        return Ok(None);
+    }
+    let result = match &query.arena.node(term)?.kind {
         NodeKind::BoolConst(value) => Some(*value),
-        NodeKind::BoolNot(child) => {
-            eval_polynomial_bool(query, *child, definitions, canonical, constants)?
-                .map(|value| !value)
-        }
+        NodeKind::BoolNot(child) => eval_polynomial_bool(
+            query,
+            *child,
+            definitions,
+            canonical,
+            constants,
+            cache,
+            poly_memo,
+        )?
+        .map(|value| !value),
         NodeKind::BoolAnd(a, b) => match (
-            eval_polynomial_bool(query, *a, definitions, canonical, constants)?,
-            eval_polynomial_bool(query, *b, definitions, canonical, constants)?,
+            eval_polynomial_bool(
+                query,
+                *a,
+                definitions,
+                canonical,
+                constants,
+                cache,
+                poly_memo,
+            )?,
+            eval_polynomial_bool(
+                query,
+                *b,
+                definitions,
+                canonical,
+                constants,
+                cache,
+                poly_memo,
+            )?,
         ) {
             (Some(false), _) | (_, Some(false)) => Some(false),
             (Some(true), Some(true)) => Some(true),
             _ => None,
         },
         NodeKind::BoolOr(a, b) => match (
-            eval_polynomial_bool(query, *a, definitions, canonical, constants)?,
-            eval_polynomial_bool(query, *b, definitions, canonical, constants)?,
+            eval_polynomial_bool(
+                query,
+                *a,
+                definitions,
+                canonical,
+                constants,
+                cache,
+                poly_memo,
+            )?,
+            eval_polynomial_bool(
+                query,
+                *b,
+                definitions,
+                canonical,
+                constants,
+                cache,
+                poly_memo,
+            )?,
         ) {
             (Some(true), _) | (_, Some(true)) => Some(true),
             (Some(false), Some(false)) => Some(false),
             _ => None,
         },
         NodeKind::BoolImplies(a, b) => match (
-            eval_polynomial_bool(query, *a, definitions, canonical, constants)?,
-            eval_polynomial_bool(query, *b, definitions, canonical, constants)?,
+            eval_polynomial_bool(
+                query,
+                *a,
+                definitions,
+                canonical,
+                constants,
+                cache,
+                poly_memo,
+            )?,
+            eval_polynomial_bool(
+                query,
+                *b,
+                definitions,
+                canonical,
+                constants,
+                cache,
+                poly_memo,
+            )?,
         ) {
             (Some(false), _) | (_, Some(true)) => Some(true),
             (Some(true), Some(false)) => Some(false),
             _ => None,
         },
         NodeKind::BoolEq(a, b) => match (
-            eval_polynomial_bool(query, *a, definitions, canonical, constants)?,
-            eval_polynomial_bool(query, *b, definitions, canonical, constants)?,
+            eval_polynomial_bool(
+                query,
+                *a,
+                definitions,
+                canonical,
+                constants,
+                cache,
+                poly_memo,
+            )?,
+            eval_polynomial_bool(
+                query,
+                *b,
+                definitions,
+                canonical,
+                constants,
+                cache,
+                poly_memo,
+            )?,
         ) {
             (Some(left), Some(right)) => Some(left == right),
             _ => None,
         },
-        NodeKind::BvEq(a, b) => {
-            eval_polynomial_bv_equality(query, *a, *b, definitions, canonical, constants)?
-        }
+        NodeKind::BvEq(a, b) => eval_polynomial_bv_equality(
+            query,
+            *a,
+            *b,
+            definitions,
+            canonical,
+            constants,
+            cache,
+            poly_memo,
+        )?,
         _ => None,
-    })
+    };
+    cache.visiting_bool.remove(&term);
+    cache.bool_memo.insert(term, result);
+    Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_polynomial_bv_equality(
     query: &Query,
     a: TermId,
@@ -504,20 +745,40 @@ fn eval_polynomial_bv_equality(
     definitions: &HashMap<TermId, TermId>,
     canonical: &HashMap<TermId, TermId>,
     constants: &HashMap<TermId, u64>,
+    cache: &mut PolyEvalCache,
+    poly_memo: &mut HashMap<TermId, Option<BvPolynomial>>,
 ) -> Result<Option<bool>> {
     if let (Some(left), Some(right)) = (
-        eval_polynomial_bv_const(query, a, definitions, canonical, constants)?,
-        eval_polynomial_bv_const(query, b, definitions, canonical, constants)?,
+        eval_polynomial_bv_const(query, a, definitions, canonical, constants, cache)?,
+        eval_polynomial_bv_const(query, b, definitions, canonical, constants, cache)?,
     ) {
         let width = query.arena.expect_bv(a, "polynomial equality")?;
         return Ok(Some(
             (left & mask_for_width(width)) == (right & mask_for_width(width)),
         ));
     }
-    let Some(left) = bv_polynomial(query, a, definitions, canonical, &mut Vec::new())? else {
+    let Some(left) = bv_polynomial(
+        query,
+        a,
+        definitions,
+        canonical,
+        &mut Vec::new(),
+        poly_memo,
+        &mut false,
+    )?
+    else {
         return Ok(None);
     };
-    let Some(right) = bv_polynomial(query, b, definitions, canonical, &mut Vec::new())? else {
+    let Some(right) = bv_polynomial(
+        query,
+        b,
+        definitions,
+        canonical,
+        &mut Vec::new(),
+        poly_memo,
+        &mut false,
+    )?
+    else {
         return Ok(None);
     };
     Ok((left.width == right.width && left.terms == right.terms).then_some(true))
@@ -529,13 +790,20 @@ fn eval_polynomial_bv_const(
     definitions: &HashMap<TermId, TermId>,
     canonical: &HashMap<TermId, TermId>,
     constants: &HashMap<TermId, u64>,
+    cache: &mut PolyEvalCache,
 ) -> Result<Option<u64>> {
     let width = query.arena.expect_bv(term, "polynomial const eval")?;
     if width > 64 {
         return Ok(None);
     }
+    if let Some(cached) = cache.bv_memo.get(&term) {
+        return Ok(*cached);
+    }
+    if !cache.visiting_bv.insert(term) {
+        return Ok(None);
+    }
     let mask = mask_for_width(width);
-    Ok(match &query.arena.node(term)?.kind {
+    let result = match &query.arena.node(term)?.kind {
         NodeKind::BvConst { bytes, .. } => Some(bytes_to_u64(bytes) & mask),
         NodeKind::BvVar { .. } => {
             let canonical_term = canonical_polynomial_term(canonical, term);
@@ -545,94 +813,126 @@ fn eval_polynomial_bv_const(
                 .get(&term)
                 .or_else(|| definitions.get(&canonical_term))
             {
-                eval_polynomial_bv_const(query, *definition, definitions, canonical, constants)?
+                eval_polynomial_bv_const(
+                    query,
+                    *definition,
+                    definitions,
+                    canonical,
+                    constants,
+                    cache,
+                )?
             } else {
                 None
             }
         }
         NodeKind::BvNot(child) => {
-            eval_polynomial_bv_const(query, *child, definitions, canonical, constants)?
+            eval_polynomial_bv_const(query, *child, definitions, canonical, constants, cache)?
                 .map(|value| (!value) & mask)
         }
         NodeKind::BvNeg(child) => {
-            eval_polynomial_bv_const(query, *child, definitions, canonical, constants)?
+            eval_polynomial_bv_const(query, *child, definitions, canonical, constants, cache)?
                 .map(|value| value.wrapping_neg() & mask)
         }
         NodeKind::BvAnd(a, b) => match (
-            eval_polynomial_bv_const(query, *a, definitions, canonical, constants)?,
-            eval_polynomial_bv_const(query, *b, definitions, canonical, constants)?,
+            eval_polynomial_bv_const(query, *a, definitions, canonical, constants, cache)?,
+            eval_polynomial_bv_const(query, *b, definitions, canonical, constants, cache)?,
         ) {
             (Some(a), Some(b)) => Some((a & b) & mask),
             _ => None,
         },
         NodeKind::BvOr(a, b) => match (
-            eval_polynomial_bv_const(query, *a, definitions, canonical, constants)?,
-            eval_polynomial_bv_const(query, *b, definitions, canonical, constants)?,
+            eval_polynomial_bv_const(query, *a, definitions, canonical, constants, cache)?,
+            eval_polynomial_bv_const(query, *b, definitions, canonical, constants, cache)?,
         ) {
             (Some(a), Some(b)) => Some((a | b) & mask),
             _ => None,
         },
         NodeKind::BvXor(a, b) => match (
-            eval_polynomial_bv_const(query, *a, definitions, canonical, constants)?,
-            eval_polynomial_bv_const(query, *b, definitions, canonical, constants)?,
+            eval_polynomial_bv_const(query, *a, definitions, canonical, constants, cache)?,
+            eval_polynomial_bv_const(query, *b, definitions, canonical, constants, cache)?,
         ) {
             (Some(a), Some(b)) => Some((a ^ b) & mask),
             _ => None,
         },
         NodeKind::BvAdd(a, b) => match (
-            eval_polynomial_bv_const(query, *a, definitions, canonical, constants)?,
-            eval_polynomial_bv_const(query, *b, definitions, canonical, constants)?,
+            eval_polynomial_bv_const(query, *a, definitions, canonical, constants, cache)?,
+            eval_polynomial_bv_const(query, *b, definitions, canonical, constants, cache)?,
         ) {
             (Some(a), Some(b)) => Some(a.wrapping_add(b) & mask),
             _ => None,
         },
         NodeKind::BvSub(a, b) => match (
-            eval_polynomial_bv_const(query, *a, definitions, canonical, constants)?,
-            eval_polynomial_bv_const(query, *b, definitions, canonical, constants)?,
+            eval_polynomial_bv_const(query, *a, definitions, canonical, constants, cache)?,
+            eval_polynomial_bv_const(query, *b, definitions, canonical, constants, cache)?,
         ) {
             (Some(a), Some(b)) => Some(a.wrapping_sub(b) & mask),
             _ => None,
         },
         NodeKind::BvMul(a, b) => match (
-            eval_polynomial_bv_const(query, *a, definitions, canonical, constants)?,
-            eval_polynomial_bv_const(query, *b, definitions, canonical, constants)?,
+            eval_polynomial_bv_const(query, *a, definitions, canonical, constants, cache)?,
+            eval_polynomial_bv_const(query, *b, definitions, canonical, constants, cache)?,
         ) {
             (Some(a), Some(b)) => Some(a.wrapping_mul(b) & mask),
             _ => None,
         },
         NodeKind::BvExtract { child, high, low } => {
-            let value = eval_polynomial_bv_const(query, *child, definitions, canonical, constants)?;
+            let value =
+                eval_polynomial_bv_const(query, *child, definitions, canonical, constants, cache)?;
             value.map(|value| (value >> low) & mask_for_width(high - low + 1))
         }
         NodeKind::BvConcat(a, b) => {
             let right_width = query.arena.expect_bv(*b, "polynomial concat")?;
             match (
-                eval_polynomial_bv_const(query, *a, definitions, canonical, constants)?,
-                eval_polynomial_bv_const(query, *b, definitions, canonical, constants)?,
+                eval_polynomial_bv_const(query, *a, definitions, canonical, constants, cache)?,
+                eval_polynomial_bv_const(query, *b, definitions, canonical, constants, cache)?,
             ) {
                 (Some(a), Some(b)) if right_width < 64 => Some(((a << right_width) | b) & mask),
                 _ => None,
             }
         }
         NodeKind::BvZeroExtend { child, .. } => {
-            eval_polynomial_bv_const(query, *child, definitions, canonical, constants)
+            eval_polynomial_bv_const(query, *child, definitions, canonical, constants, cache)
                 .map(|value| value.map(|value| value & mask))?
         }
         NodeKind::BvIte {
             cond,
             then_value,
             else_value,
-        } => match eval_polynomial_bool(query, *cond, definitions, canonical, constants)? {
-            Some(true) => {
-                eval_polynomial_bv_const(query, *then_value, definitions, canonical, constants)?
+        } => {
+            let mut local_poly_memo = HashMap::new();
+            match eval_polynomial_bool(
+                query,
+                *cond,
+                definitions,
+                canonical,
+                constants,
+                cache,
+                &mut local_poly_memo,
+            )? {
+                Some(true) => eval_polynomial_bv_const(
+                    query,
+                    *then_value,
+                    definitions,
+                    canonical,
+                    constants,
+                    cache,
+                )?,
+                Some(false) => eval_polynomial_bv_const(
+                    query,
+                    *else_value,
+                    definitions,
+                    canonical,
+                    constants,
+                    cache,
+                )?,
+                None => None,
             }
-            Some(false) => {
-                eval_polynomial_bv_const(query, *else_value, definitions, canonical, constants)?
-            }
-            None => None,
-        },
+        }
         _ => None,
-    })
+    };
+    cache.visiting_bv.remove(&term);
+    cache.bv_memo.insert(term, result);
+    Ok(result)
 }
 
 fn bv_polynomial(
@@ -641,18 +941,25 @@ fn bv_polynomial(
     definitions: &HashMap<TermId, TermId>,
     canonical: &HashMap<TermId, TermId>,
     stack: &mut Vec<TermId>,
+    memo: &mut HashMap<TermId, Option<BvPolynomial>>,
+    hit_limit_or_cycle: &mut bool,
 ) -> Result<Option<BvPolynomial>> {
     let width = query.arena.expect_bv(term, "polynomial term")?;
     if width > 4_096 {
         return Ok(None);
     }
-    if stack.len() > 64 || stack.contains(&term) {
+    if let Some(cached) = memo.get(&term) {
+        return Ok(cached.clone());
+    }
+    if stack.len() > 256 || stack.contains(&term) {
+        *hit_limit_or_cycle = true;
         return Ok(Some(polynomial_base(
             canonical_polynomial_term(canonical, term),
             width,
         )));
     }
     stack.push(term);
+    let mut local_cycle = false;
     let result = match &query.arena.node(term)?.kind {
         NodeKind::BvConst { bytes, .. } => {
             if bytes.iter().copied().skip(8).any(|byte| byte != 0) {
@@ -672,7 +979,15 @@ fn bv_polynomial(
                 .get(&term)
                 .or_else(|| definitions.get(&canonical_term))
             {
-                bv_polynomial(query, *definition, definitions, canonical, stack)?
+                bv_polynomial(
+                    query,
+                    *definition,
+                    definitions,
+                    canonical,
+                    stack,
+                    memo,
+                    &mut local_cycle,
+                )?
             } else {
                 Some(polynomial_base(canonical_term, width))
             }
@@ -684,6 +999,8 @@ fn bv_polynomial(
             definitions,
             canonical,
             stack,
+            memo,
+            &mut local_cycle,
             |left, right| {
                 polynomial_add_assign(left, &right);
                 Some(())
@@ -696,13 +1013,23 @@ fn bv_polynomial(
             definitions,
             canonical,
             stack,
+            memo,
+            &mut local_cycle,
             |left, right| {
                 polynomial_sub_assign(left, &right);
                 Some(())
             },
         )?,
         NodeKind::BvNeg(child) => {
-            let mut value = bv_polynomial(query, *child, definitions, canonical, stack)?;
+            let mut value = bv_polynomial(
+                query,
+                *child,
+                definitions,
+                canonical,
+                stack,
+                memo,
+                &mut local_cycle,
+            )?;
             if let Some(value) = &mut value {
                 polynomial_neg_assign(value);
             }
@@ -715,12 +1042,28 @@ fn bv_polynomial(
             definitions,
             canonical,
             stack,
+            memo,
+            &mut local_cycle,
             |left, right| polynomial_mul_assign(left, &right),
         )?,
         NodeKind::BvZeroExtend { child, .. } => match &query.arena.node(*child)?.kind {
             NodeKind::BvConst { .. } => {
-                let Some(mut value) = bv_polynomial(query, *child, definitions, canonical, stack)?
+                let Some(mut value) = bv_polynomial(
+                    query,
+                    *child,
+                    definitions,
+                    canonical,
+                    stack,
+                    memo,
+                    &mut local_cycle,
+                )?
                 else {
+                    stack.pop();
+                    if !local_cycle {
+                        memo.insert(term, None);
+                    } else {
+                        *hit_limit_or_cycle = true;
+                    }
                     return Ok(None);
                 };
                 value.width = width;
@@ -741,6 +1084,11 @@ fn bv_polynomial(
         )),
     };
     stack.pop();
+    if local_cycle {
+        *hit_limit_or_cycle = true;
+    } else {
+        memo.insert(term, result.clone());
+    }
     Ok(result)
 }
 
@@ -750,6 +1098,7 @@ fn polynomial_base(term: TermId, width: u32) -> BvPolynomial {
     BvPolynomial { width, terms }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn combine_polynomial(
     query: &Query,
     a: TermId,
@@ -757,11 +1106,29 @@ fn combine_polynomial(
     definitions: &HashMap<TermId, TermId>,
     canonical: &HashMap<TermId, TermId>,
     stack: &mut Vec<TermId>,
+    memo: &mut HashMap<TermId, Option<BvPolynomial>>,
+    hit_limit_or_cycle: &mut bool,
     combine: impl FnOnce(&mut BvPolynomial, BvPolynomial) -> Option<()>,
 ) -> Result<Option<BvPolynomial>> {
     let (Some(mut left), Some(right)) = (
-        bv_polynomial(query, a, definitions, canonical, stack)?,
-        bv_polynomial(query, b, definitions, canonical, stack)?,
+        bv_polynomial(
+            query,
+            a,
+            definitions,
+            canonical,
+            stack,
+            memo,
+            hit_limit_or_cycle,
+        )?,
+        bv_polynomial(
+            query,
+            b,
+            definitions,
+            canonical,
+            stack,
+            memo,
+            hit_limit_or_cycle,
+        )?,
     ) else {
         return Ok(None);
     };

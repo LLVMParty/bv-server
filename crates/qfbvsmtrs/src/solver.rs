@@ -153,7 +153,7 @@ impl Solver {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(SolveResult::unknown("budget exhausted"));
         }
-        if let Some(hit) = shortcuts::try_solve(query, want_model, &self.config)? {
+        if let Some(hit) = shortcuts::try_solve(query, want_model, &self.config, deadline)? {
             if self.config.is_cancelled() {
                 return Ok(SolveResult::unknown("cancelled"));
             }

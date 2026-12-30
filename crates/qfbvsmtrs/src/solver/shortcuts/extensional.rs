@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::Result;
 use crate::ir::{NodeKind, TermId};
@@ -65,14 +65,21 @@ impl BitUnionFind {
 
 pub(in crate::solver) fn has_extensional_candidate_contradiction(query: &Query) -> Result<bool> {
     let mut forbidden_sets = Vec::new();
+    let mut visited = HashSet::new();
     for assertion in &query.assertions {
-        collect_forbidden_extract_sets(query, assertion.root, &mut forbidden_sets)?;
+        collect_forbidden_extract_sets(query, assertion.root, &mut forbidden_sets, &mut visited)?;
     }
     if forbidden_sets.is_empty() {
         return Ok(false);
     }
+    let mut visited_disj = HashSet::new();
     for assertion in &query.assertions {
-        if has_contradictory_candidate_disjunction(query, assertion.root, &forbidden_sets)? {
+        if has_contradictory_candidate_disjunction(
+            query,
+            assertion.root,
+            &forbidden_sets,
+            &mut visited_disj,
+        )? {
             return Ok(true);
         }
     }
@@ -83,11 +90,14 @@ fn collect_forbidden_extract_sets(
     query: &Query,
     term: TermId,
     out: &mut Vec<Vec<ForbiddenExtractEquality>>,
+    visited: &mut HashSet<TermId>,
 ) -> Result<()> {
     match &query.arena.node(term)?.kind {
         NodeKind::BoolAnd(a, b) => {
-            collect_forbidden_extract_sets(query, *a, out)?;
-            collect_forbidden_extract_sets(query, *b, out)?;
+            if visited.insert(term) {
+                collect_forbidden_extract_sets(query, *a, out, visited)?;
+                collect_forbidden_extract_sets(query, *b, out, visited)?;
+            }
         }
         _ => {
             let mut leaves = Vec::new();
@@ -156,12 +166,16 @@ fn has_contradictory_candidate_disjunction(
     query: &Query,
     term: TermId,
     forbidden_sets: &[Vec<ForbiddenExtractEquality>],
+    visited: &mut HashSet<TermId>,
 ) -> Result<bool> {
     match &query.arena.node(term)?.kind {
         NodeKind::BoolAnd(a, b) => {
+            if !visited.insert(term) {
+                return Ok(false);
+            }
             Ok(
-                has_contradictory_candidate_disjunction(query, *a, forbidden_sets)?
-                    || has_contradictory_candidate_disjunction(query, *b, forbidden_sets)?,
+                has_contradictory_candidate_disjunction(query, *a, forbidden_sets, visited)?
+                    || has_contradictory_candidate_disjunction(query, *b, forbidden_sets, visited)?,
             )
         }
         NodeKind::BoolOr(_, _) => {
@@ -189,7 +203,7 @@ fn candidate_contradicts_forbidden_extracts(
     forbidden_sets: &[Vec<ForbiddenExtractEquality>],
 ) -> Result<bool> {
     let mut equalities = Vec::new();
-    collect_bv_equalities_in_conjunction(query, candidate, &mut equalities)?;
+    collect_bv_equalities_in_conjunction(query, candidate, &mut equalities, &mut HashSet::new())?;
     if equalities.is_empty() {
         return Ok(false);
     }
@@ -228,12 +242,13 @@ fn collect_bv_equalities_in_conjunction(
     query: &Query,
     term: TermId,
     out: &mut Vec<(TermId, TermId)>,
+    visited: &mut HashSet<TermId>,
 ) -> Result<()> {
     match &query.arena.node(term)?.kind {
         NodeKind::BvEq(a, b) => out.push((*a, *b)),
-        NodeKind::BoolAnd(a, b) => {
-            collect_bv_equalities_in_conjunction(query, *a, out)?;
-            collect_bv_equalities_in_conjunction(query, *b, out)?;
+        NodeKind::BoolAnd(a, b) if visited.insert(term) => {
+            collect_bv_equalities_in_conjunction(query, *a, out, visited)?;
+            collect_bv_equalities_in_conjunction(query, *b, out, visited)?;
         }
         _ => {}
     }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::Result;
 use crate::ir::{NodeKind, Sort, TermId};
@@ -19,6 +19,14 @@ struct LinearSliceExpr {
     term: Option<(TermId, u64)>,
 }
 
+#[derive(Default)]
+struct WitnessMemo {
+    linear_slice: HashMap<TermId, Option<LinearSliceExpr>>,
+    slice_bits: HashMap<TermId, Option<Vec<SliceBit>>>,
+    possible_mask: HashMap<TermId, Option<u64>>,
+    affine_terms: HashMap<TermId, Option<AffineTerm>>,
+}
+
 pub(in crate::solver) fn has_linear_slice_sat_witness(query: &Query) -> Result<bool> {
     if !query.assumptions.is_empty() || query.arena.len() > 30_000 {
         return Ok(false);
@@ -34,10 +42,11 @@ pub(in crate::solver) fn has_linear_slice_sat_witness(query: &Query) -> Result<b
         )?;
     }
 
+    let mut memo = WitnessMemo::default();
     let mut constraints = BTreeMap::new();
     for &(a, b) in &equalities {
         let mut candidate = constraints.clone();
-        if add_linear_slice_equality(query, a, b, &mut candidate)? {
+        if add_linear_slice_equality(query, a, b, &mut candidate, &mut memo)? {
             let assignment = bit_constraints_to_assignment(query, &candidate)?;
             if crate::eval::query_satisfied_by_bv_assignment(query, &assignment)? {
                 return Ok(true);
@@ -48,7 +57,7 @@ pub(in crate::solver) fn has_linear_slice_sat_witness(query: &Query) -> Result<b
 
     for &(a, b) in &disequalities {
         let mut candidate = constraints.clone();
-        if add_linear_slice_disequality(query, a, b, &mut candidate)? {
+        if add_linear_slice_disequality(query, a, b, &mut candidate, &mut memo)? {
             let assignment = bit_constraints_to_assignment(query, &candidate)?;
             if crate::eval::query_satisfied_by_bv_assignment(query, &assignment)? {
                 return Ok(true);
@@ -59,7 +68,7 @@ pub(in crate::solver) fn has_linear_slice_sat_witness(query: &Query) -> Result<b
 
     for &(a, b) in &equalities {
         let mut candidate = BTreeMap::new();
-        if add_linear_slice_equality(query, a, b, &mut candidate)? {
+        if add_linear_slice_equality(query, a, b, &mut candidate, &mut memo)? {
             let assignment = bit_constraints_to_assignment(query, &candidate)?;
             if crate::eval::query_satisfied_by_bv_assignment(query, &assignment)? {
                 return Ok(true);
@@ -68,7 +77,7 @@ pub(in crate::solver) fn has_linear_slice_sat_witness(query: &Query) -> Result<b
     }
     for &(a, b) in &disequalities {
         let mut candidate = BTreeMap::new();
-        if add_linear_slice_disequality(query, a, b, &mut candidate)? {
+        if add_linear_slice_disequality(query, a, b, &mut candidate, &mut memo)? {
             let assignment = bit_constraints_to_assignment(query, &candidate)?;
             if crate::eval::query_satisfied_by_bv_assignment(query, &assignment)? {
                 return Ok(true);
@@ -83,11 +92,12 @@ fn add_linear_slice_equality(
     a: TermId,
     b: TermId,
     constraints: &mut BTreeMap<(TermId, u32), bool>,
+    memo: &mut WitnessMemo,
 ) -> Result<bool> {
-    let Some(mut left) = linear_slice_expr(query, a)? else {
+    let Some(mut left) = linear_slice_expr(query, a, memo)? else {
         return Ok(false);
     };
-    let Some(right) = linear_slice_expr(query, b)? else {
+    let Some(right) = linear_slice_expr(query, b, memo)? else {
         return Ok(false);
     };
     if left.width != right.width || left.width > 32 {
@@ -106,7 +116,7 @@ fn add_linear_slice_equality(
         .wrapping_neg()
         .wrapping_mul(mod_inverse_power_two(coeff, left.width))
         & mask;
-    assign_slice_value(query, term, required, constraints)
+    assign_slice_value(query, term, required, constraints, memo)
 }
 
 fn add_linear_slice_disequality(
@@ -114,11 +124,12 @@ fn add_linear_slice_disequality(
     a: TermId,
     b: TermId,
     constraints: &mut BTreeMap<(TermId, u32), bool>,
+    memo: &mut WitnessMemo,
 ) -> Result<bool> {
-    let Some(mut left) = linear_slice_expr(query, a)? else {
+    let Some(mut left) = linear_slice_expr(query, a, memo)? else {
         return Ok(false);
     };
-    let Some(right) = linear_slice_expr(query, b)? else {
+    let Some(right) = linear_slice_expr(query, b, memo)? else {
         return Ok(false);
     };
     if left.width != right.width || left.width > 32 {
@@ -143,7 +154,7 @@ fn add_linear_slice_disequality(
             continue;
         }
         let mut candidate = constraints.clone();
-        if assign_slice_value(query, term, value, &mut candidate)? {
+        if assign_slice_value(query, term, value, &mut candidate, memo)? {
             *constraints = candidate;
             return Ok(true);
         }
@@ -151,7 +162,14 @@ fn add_linear_slice_disequality(
     Ok(false)
 }
 
-fn linear_slice_expr(query: &Query, term: TermId) -> Result<Option<LinearSliceExpr>> {
+fn linear_slice_expr(
+    query: &Query,
+    term: TermId,
+    memo: &mut WitnessMemo,
+) -> Result<Option<LinearSliceExpr>> {
+    if let Some(cached) = memo.linear_slice.get(&term) {
+        return Ok(cached.clone());
+    }
     let Sort::Bv(width) = query.arena.sort(term)? else {
         return Ok(None);
     };
@@ -159,62 +177,66 @@ fn linear_slice_expr(query: &Query, term: TermId) -> Result<Option<LinearSliceEx
         return Ok(None);
     }
     let mask = mask_for_width(width);
-    let arithmetic = match &query.arena.node(term)?.kind {
-        NodeKind::BvConst { bytes, .. } => {
-            return Ok(Some(LinearSliceExpr {
-                width,
-                constant: bytes_to_u64(bytes) & mask,
-                term: None,
-            }));
-        }
-        NodeKind::BvAdd(a, b) => combine_linear_slice(query, *a, *b, |left, right| {
+    let result = match &query.arena.node(term)?.kind {
+        NodeKind::BvConst { bytes, .. } => Some(LinearSliceExpr {
+            width,
+            constant: bytes_to_u64(bytes) & mask,
+            term: None,
+        }),
+        NodeKind::BvAdd(a, b) => combine_linear_slice(query, *a, *b, memo, |left, right| {
             linear_slice_add_assign(left, right);
         })?,
-        NodeKind::BvSub(a, b) => combine_linear_slice(query, *a, *b, |left, right| {
+        NodeKind::BvSub(a, b) => combine_linear_slice(query, *a, *b, memo, |left, right| {
             linear_slice_sub_assign(left, right);
         })?,
         NodeKind::BvNeg(child) => {
-            let Some(mut value) = linear_slice_expr(query, *child)? else {
-                return Ok(None);
-            };
-            linear_slice_neg_assign(&mut value);
-            return Ok(Some(value));
+            if let Some(mut value) = linear_slice_expr(query, *child, memo)? {
+                linear_slice_neg_assign(&mut value);
+                Some(value)
+            } else {
+                None
+            }
         }
         NodeKind::BvMul(a, b) => {
             if let Some((constant, other)) = const_times_other(query, *a, *b)? {
-                let Some(mut value) = linear_slice_expr(query, other)? else {
-                    return Ok(None);
-                };
-                linear_slice_scale_assign(&mut value, constant);
-                return Ok(Some(value));
+                if let Some(mut value) = linear_slice_expr(query, other, memo)? {
+                    linear_slice_scale_assign(&mut value, constant);
+                    Some(value)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            None
         }
         _ => None,
     };
-    if arithmetic.is_some() {
-        return Ok(arithmetic);
-    }
-    if slice_bits(query, term)?.is_some() {
-        Ok(Some(LinearSliceExpr {
+    let result = if result.is_some() {
+        result
+    } else if slice_bits(query, term, memo)?.is_some() {
+        Some(LinearSliceExpr {
             width,
             constant: 0,
             term: Some((term, 1)),
-        }))
+        })
     } else {
-        Ok(None)
-    }
+        None
+    };
+    memo.linear_slice.insert(term, result.clone());
+    Ok(result)
 }
 
 fn combine_linear_slice(
     query: &Query,
     a: TermId,
     b: TermId,
+    memo: &mut WitnessMemo,
     combine: impl FnOnce(&mut LinearSliceExpr, &LinearSliceExpr),
 ) -> Result<Option<LinearSliceExpr>> {
-    let (Some(mut left), Some(right)) =
-        (linear_slice_expr(query, a)?, linear_slice_expr(query, b)?)
-    else {
+    let (Some(mut left), Some(right)) = (
+        linear_slice_expr(query, a, memo)?,
+        linear_slice_expr(query, b, memo)?,
+    ) else {
         return Ok(None);
     };
     if left.width != right.width {
@@ -275,8 +297,9 @@ fn assign_slice_value(
     term: TermId,
     value: u64,
     constraints: &mut BTreeMap<(TermId, u32), bool>,
+    memo: &mut WitnessMemo,
 ) -> Result<bool> {
-    let Some(bits) = slice_bits(query, term)? else {
+    let Some(bits) = slice_bits(query, term, memo)? else {
         return Ok(false);
     };
     for (index, bit) in bits.into_iter().enumerate() {
@@ -321,19 +344,28 @@ fn bit_constraints_to_assignment(
     Ok(assignment)
 }
 
-fn slice_bits(query: &Query, term: TermId) -> Result<Option<Vec<SliceBit>>> {
+fn slice_bits(
+    query: &Query,
+    term: TermId,
+    memo: &mut WitnessMemo,
+) -> Result<Option<Vec<SliceBit>>> {
+    if let Some(cached) = memo.slice_bits.get(&term) {
+        return Ok(cached.clone());
+    }
     let Sort::Bv(width) = query.arena.sort(term)? else {
         return Ok(None);
     };
     if width > 64 {
         return Ok(None);
     }
-    let bits = match &query.arena.node(term)?.kind {
-        NodeKind::BvConst { bytes, .. } => (0..width)
-            .map(|bit| SliceBit::Const(((bytes[(bit / 8) as usize] >> (bit % 8)) & 1) != 0))
-            .collect(),
+    let result = match &query.arena.node(term)?.kind {
+        NodeKind::BvConst { bytes, .. } => Some(
+            (0..width)
+                .map(|bit| SliceBit::Const(((bytes[(bit / 8) as usize] >> (bit % 8)) & 1) != 0))
+                .collect(),
+        ),
         NodeKind::BvVar { width, .. } if *width <= 8 => {
-            (0..*width).map(|bit| SliceBit::Var(term, bit)).collect()
+            Some((0..*width).map(|bit| SliceBit::Var(term, bit)).collect())
         }
         NodeKind::BvZeroExtend { child, extra } => {
             let child_width = match query.arena.sort(*child)? {
@@ -341,66 +373,69 @@ fn slice_bits(query: &Query, term: TermId) -> Result<Option<Vec<SliceBit>>> {
                 Sort::Bool => return Ok(None),
             };
             if child_width + extra != width {
-                return Ok(None);
+                None
+            } else if let Some(mut bits) = slice_bits(query, *child, memo)? {
+                bits.resize(width as usize, SliceBit::Const(false));
+                Some(bits)
+            } else {
+                None
             }
-            let Some(mut bits) = slice_bits(query, *child)? else {
-                return Ok(None);
-            };
-            bits.resize(width as usize, SliceBit::Const(false));
-            bits
         }
         NodeKind::BvShl(value, amount) => {
-            let Some(shift) = const_u64(query, *amount)? else {
-                return Ok(None);
-            };
-            let Some(input) = slice_bits(query, *value)? else {
-                return Ok(None);
-            };
-            shift_slice_left(&input, width, shift)
+            if let Some(shift) = const_u64(query, *amount)? {
+                slice_bits(query, *value, memo)?.map(|input| shift_slice_left(&input, width, shift))
+            } else {
+                None
+            }
         }
         NodeKind::BvLShr(value, amount) => {
-            let Some(shift) = const_u64(query, *amount)? else {
-                return Ok(None);
-            };
-            let Some(input) = slice_bits(query, *value)? else {
-                return Ok(None);
-            };
-            shift_slice_right(&input, width, shift)
+            if let Some(shift) = const_u64(query, *amount)? {
+                slice_bits(query, *value, memo)?
+                    .map(|input| shift_slice_right(&input, width, shift))
+            } else {
+                None
+            }
         }
         NodeKind::BvOr(a, b) | NodeKind::BvAdd(a, b) => {
-            let (Some(left_mask), Some(right_mask)) =
-                (possible_bit_mask(query, *a)?, possible_bit_mask(query, *b)?)
-            else {
-                return Ok(None);
-            };
-            if (left_mask & right_mask) != 0 {
-                return Ok(None);
+            match (
+                possible_bit_mask(query, *a, memo)?,
+                possible_bit_mask(query, *b, memo)?,
+            ) {
+                (Some(left_mask), Some(right_mask)) if (left_mask & right_mask) == 0 => {
+                    match (slice_bits(query, *a, memo)?, slice_bits(query, *b, memo)?) {
+                        (Some(left), Some(right)) => {
+                            Some(merge_disjoint_slice_bits(width, &left, &right)?)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
             }
-            let (Some(left), Some(right)) = (slice_bits(query, *a)?, slice_bits(query, *b)?) else {
-                return Ok(None);
-            };
-            merge_disjoint_slice_bits(width, &left, &right)?
         }
         NodeKind::BvConcat(a, b) => {
-            let (Some(left), Some(right)) = (slice_bits(query, *a)?, slice_bits(query, *b)?) else {
-                return Ok(None);
-            };
-            let mut bits = right;
-            bits.extend(left);
-            bits
+            match (slice_bits(query, *a, memo)?, slice_bits(query, *b, memo)?) {
+                (Some(left), Some(mut right)) => {
+                    right.extend(left);
+                    Some(right)
+                }
+                _ => None,
+            }
         }
         NodeKind::BvExtract { child, high, low } => {
-            let Some(input) = slice_bits(query, *child)? else {
-                return Ok(None);
-            };
-            if high < low || *high as usize >= input.len() {
-                return Ok(None);
+            if let Some(input) = slice_bits(query, *child, memo)? {
+                if high >= low && (*high as usize) < input.len() {
+                    Some(input[*low as usize..=*high as usize].to_vec())
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            input[*low as usize..=*high as usize].to_vec()
         }
-        _ => return Ok(None),
+        _ => None,
     };
-    Ok(Some(bits))
+    memo.slice_bits.insert(term, result.clone());
+    Ok(result)
 }
 
 fn shift_slice_left(input: &[SliceBit], width: u32, shift: u64) -> Vec<SliceBit> {
@@ -480,14 +515,16 @@ pub(in crate::solver) fn has_affine_byte_sat_witness(query: &Query) -> Result<bo
         )?;
     }
     let mut domains = BTreeMap::new();
+    let mut visited_domains = HashSet::new();
     for assertion in &query.assertions {
-        collect_byte_domains(query, assertion.root, &mut domains)?;
+        collect_byte_domains(query, assertion.root, &mut domains, &mut visited_domains)?;
     }
+    let mut memo = WitnessMemo::default();
     for &(a, b) in &equalities {
-        let Some(mut left) = affine_term(query, a)? else {
+        let Some(mut left) = affine_term(query, a, &mut memo)? else {
             continue;
         };
-        let Some(right) = affine_term(query, b)? else {
+        let Some(right) = affine_term(query, b, &mut memo)? else {
             continue;
         };
         if left.width != right.width || left.width > 32 || left.width < 8 {
@@ -504,7 +541,10 @@ pub(in crate::solver) fn has_affine_byte_sat_witness(query: &Query) -> Result<bo
     Ok(false)
 }
 
-fn affine_term(query: &Query, term: TermId) -> Result<Option<AffineTerm>> {
+fn affine_term(query: &Query, term: TermId, memo: &mut WitnessMemo) -> Result<Option<AffineTerm>> {
+    if let Some(cached) = memo.affine_terms.get(&term) {
+        return Ok(cached.clone());
+    }
     let Sort::Bv(width) = query.arena.sort(term)? else {
         return Ok(None);
     };
@@ -512,20 +552,20 @@ fn affine_term(query: &Query, term: TermId) -> Result<Option<AffineTerm>> {
         return Ok(None);
     }
     let mask = mask_for_width(width);
-    match &query.arena.node(term)?.kind {
-        NodeKind::BvConst { bytes, .. } => Ok(Some(AffineTerm {
+    let result = match &query.arena.node(term)?.kind {
+        NodeKind::BvConst { bytes, .. } => Some(AffineTerm {
             width,
             constant: bytes_to_u64(bytes) & mask,
             coeffs: BTreeMap::new(),
-        })),
+        }),
         NodeKind::BvVar { width, .. } if *width <= 8 => {
             let mut coeffs = BTreeMap::new();
             coeffs.insert(term, 1);
-            Ok(Some(AffineTerm {
+            Some(AffineTerm {
                 width: *width,
                 constant: 0,
                 coeffs,
-            }))
+            })
         }
         NodeKind::BvZeroExtend { child, extra } => {
             let child_width = match query.arena.sort(*child)? {
@@ -533,94 +573,91 @@ fn affine_term(query: &Query, term: TermId) -> Result<Option<AffineTerm>> {
                 Sort::Bool => return Ok(None),
             };
             if child_width + extra != width || child_width > 8 {
-                return Ok(None);
+                None
+            } else if let Some(mut child_term) = affine_term(query, *child, memo)? {
+                child_term.width = width;
+                child_term.constant &= mask;
+                Some(child_term)
+            } else {
+                None
             }
-            let Some(mut child_term) = affine_term(query, *child)? else {
-                return Ok(None);
-            };
-            child_term.width = width;
-            child_term.constant &= mask;
-            Ok(Some(child_term))
         }
         NodeKind::BvOr(a, b) => {
-            let Some(left_mask) = possible_bit_mask(query, *a)? else {
-                return Ok(None);
-            };
-            let Some(right_mask) = possible_bit_mask(query, *b)? else {
-                return Ok(None);
-            };
-            if (left_mask & right_mask) != 0 {
-                return Ok(None);
+            match (
+                possible_bit_mask(query, *a, memo)?,
+                possible_bit_mask(query, *b, memo)?,
+            ) {
+                (Some(left_mask), Some(right_mask)) if (left_mask & right_mask) == 0 => {
+                    match (affine_term(query, *a, memo)?, affine_term(query, *b, memo)?) {
+                        (Some(mut left), Some(right)) if left.width == right.width => {
+                            affine_add_assign(&mut left, &right);
+                            Some(left)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
             }
-            let (Some(mut left), Some(right)) = (affine_term(query, *a)?, affine_term(query, *b)?)
-            else {
-                return Ok(None);
-            };
-            if left.width != right.width {
-                return Ok(None);
-            }
-            affine_add_assign(&mut left, &right);
-            Ok(Some(left))
         }
         NodeKind::BvAdd(a, b) => {
-            let (Some(mut left), Some(right)) = (affine_term(query, *a)?, affine_term(query, *b)?)
-            else {
-                return Ok(None);
-            };
-            if left.width != right.width {
-                return Ok(None);
+            match (affine_term(query, *a, memo)?, affine_term(query, *b, memo)?) {
+                (Some(mut left), Some(right)) if left.width == right.width => {
+                    affine_add_assign(&mut left, &right);
+                    Some(left)
+                }
+                _ => None,
             }
-            affine_add_assign(&mut left, &right);
-            Ok(Some(left))
         }
         NodeKind::BvSub(a, b) => {
-            let (Some(mut left), Some(right)) = (affine_term(query, *a)?, affine_term(query, *b)?)
-            else {
-                return Ok(None);
-            };
-            if left.width != right.width {
-                return Ok(None);
+            match (affine_term(query, *a, memo)?, affine_term(query, *b, memo)?) {
+                (Some(mut left), Some(right)) if left.width == right.width => {
+                    affine_sub_assign(&mut left, &right);
+                    Some(left)
+                }
+                _ => None,
             }
-            affine_sub_assign(&mut left, &right);
-            Ok(Some(left))
         }
         NodeKind::BvNeg(child) => {
-            let Some(mut value) = affine_term(query, *child)? else {
-                return Ok(None);
-            };
-            affine_neg_assign(&mut value);
-            Ok(Some(value))
+            if let Some(mut value) = affine_term(query, *child, memo)? {
+                affine_neg_assign(&mut value);
+                Some(value)
+            } else {
+                None
+            }
         }
         NodeKind::BvMul(a, b) => {
             if let Some((constant, other)) = const_times_other(query, *a, *b)? {
-                let Some(mut value) = affine_term(query, other)? else {
-                    return Ok(None);
-                };
-                affine_scale_assign(&mut value, constant);
-                Ok(Some(value))
+                if let Some(mut value) = affine_term(query, other, memo)? {
+                    affine_scale_assign(&mut value, constant);
+                    Some(value)
+                } else {
+                    None
+                }
             } else {
-                Ok(None)
+                None
             }
         }
         NodeKind::BvShl(value, amount) => {
-            let Some(shift) = const_u64(query, *amount)? else {
-                return Ok(None);
-            };
-            if shift >= u64::from(width) {
-                return Ok(Some(AffineTerm {
-                    width,
-                    constant: 0,
-                    coeffs: BTreeMap::new(),
-                }));
+            if let Some(shift) = const_u64(query, *amount)? {
+                if shift >= u64::from(width) {
+                    Some(AffineTerm {
+                        width,
+                        constant: 0,
+                        coeffs: BTreeMap::new(),
+                    })
+                } else if let Some(mut value) = affine_term(query, *value, memo)? {
+                    if value.width == width {
+                        affine_scale_assign(&mut value, 1u64 << shift);
+                        Some(value)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            let Some(mut value) = affine_term(query, *value)? else {
-                return Ok(None);
-            };
-            if value.width != width {
-                return Ok(None);
-            }
-            affine_scale_assign(&mut value, 1u64 << shift);
-            Ok(Some(value))
         }
         NodeKind::BvConcat(a, b) => {
             let (Sort::Bv(left_width), Sort::Bv(right_width)) =
@@ -629,24 +666,30 @@ fn affine_term(query: &Query, term: TermId) -> Result<Option<AffineTerm>> {
                 return Ok(None);
             };
             if left_width + right_width != width || right_width >= 64 {
-                return Ok(None);
+                None
+            } else {
+                match (affine_term(query, *a, memo)?, affine_term(query, *b, memo)?) {
+                    (Some(mut left), Some(mut right)) => {
+                        left.width = width;
+                        right.width = width;
+                        affine_scale_assign(&mut left, 1u64 << right_width);
+                        affine_add_assign(&mut left, &right);
+                        Some(left)
+                    }
+                    _ => None,
+                }
             }
-            let (Some(mut left), Some(mut right)) =
-                (affine_term(query, *a)?, affine_term(query, *b)?)
-            else {
-                return Ok(None);
-            };
-            left.width = width;
-            right.width = width;
-            affine_scale_assign(&mut left, 1u64 << right_width);
-            affine_add_assign(&mut left, &right);
-            Ok(Some(left))
         }
-        _ => Ok(None),
-    }
+        _ => None,
+    };
+    memo.affine_terms.insert(term, result.clone());
+    Ok(result)
 }
 
-fn possible_bit_mask(query: &Query, term: TermId) -> Result<Option<u64>> {
+fn possible_bit_mask(query: &Query, term: TermId, memo: &mut WitnessMemo) -> Result<Option<u64>> {
+    if let Some(cached) = memo.possible_mask.get(&term) {
+        return Ok(*cached);
+    }
     let Sort::Bv(width) = query.arena.sort(term)? else {
         return Ok(None);
     };
@@ -654,7 +697,7 @@ fn possible_bit_mask(query: &Query, term: TermId) -> Result<Option<u64>> {
         return Ok(None);
     }
     let width_mask = mask_for_width(width);
-    Ok(match &query.arena.node(term)?.kind {
+    let result = match &query.arena.node(term)?.kind {
         NodeKind::BvConst { bytes, .. } => Some(bytes_to_u64(bytes) & width_mask),
         NodeKind::BvVar { width, .. } if *width <= 8 => Some(mask_for_width(*width)),
         NodeKind::BvZeroExtend { child, extra } => {
@@ -665,25 +708,27 @@ fn possible_bit_mask(query: &Query, term: TermId) -> Result<Option<u64>> {
             if child_width + extra != width {
                 None
             } else {
-                possible_bit_mask(query, *child)?
+                possible_bit_mask(query, *child, memo)?
             }
         }
         NodeKind::BvShl(value, amount) => {
             let Some(shift) = const_u64(query, *amount)? else {
+                memo.possible_mask.insert(term, None);
                 return Ok(None);
             };
             if shift >= u64::from(width) {
                 Some(0)
             } else {
-                possible_bit_mask(query, *value)?.map(|mask| (mask << shift) & width_mask)
+                possible_bit_mask(query, *value, memo)?.map(|mask| (mask << shift) & width_mask)
             }
         }
-        NodeKind::BvOr(a, b) => {
-            match (possible_bit_mask(query, *a)?, possible_bit_mask(query, *b)?) {
-                (Some(a), Some(b)) => Some((a | b) & width_mask),
-                _ => None,
-            }
-        }
+        NodeKind::BvOr(a, b) => match (
+            possible_bit_mask(query, *a, memo)?,
+            possible_bit_mask(query, *b, memo)?,
+        ) {
+            (Some(a), Some(b)) => Some((a | b) & width_mask),
+            _ => None,
+        },
         NodeKind::BvConcat(a, b) => {
             let Sort::Bv(right_width) = query.arena.sort(*b)? else {
                 return Ok(None);
@@ -691,14 +736,19 @@ fn possible_bit_mask(query: &Query, term: TermId) -> Result<Option<u64>> {
             if right_width >= 64 {
                 None
             } else {
-                match (possible_bit_mask(query, *a)?, possible_bit_mask(query, *b)?) {
+                match (
+                    possible_bit_mask(query, *a, memo)?,
+                    possible_bit_mask(query, *b, memo)?,
+                ) {
                     (Some(a), Some(b)) => Some(((a << right_width) | b) & width_mask),
                     _ => None,
                 }
             }
         }
         _ => None,
-    })
+    };
+    memo.possible_mask.insert(term, result);
+    Ok(result)
 }
 
 fn const_times_other(query: &Query, a: TermId, b: TermId) -> Result<Option<(u64, TermId)>> {
@@ -767,11 +817,12 @@ fn collect_byte_domains(
     query: &Query,
     term: TermId,
     domains: &mut BTreeMap<TermId, Vec<u8>>,
+    visited: &mut HashSet<TermId>,
 ) -> Result<()> {
     match &query.arena.node(term)?.kind {
-        NodeKind::BoolAnd(a, b) => {
-            collect_byte_domains(query, *a, domains)?;
-            collect_byte_domains(query, *b, domains)?;
+        NodeKind::BoolAnd(a, b) if visited.insert(term) => {
+            collect_byte_domains(query, *a, domains, visited)?;
+            collect_byte_domains(query, *b, domains, visited)?;
         }
         NodeKind::BoolNot(child) => {
             if let NodeKind::BvEq(a, b) = &query.arena.node(*child)?.kind {

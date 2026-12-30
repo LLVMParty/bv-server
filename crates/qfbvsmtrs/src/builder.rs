@@ -14,6 +14,7 @@ type Polynomial = BTreeMap<Monomial, Vec<u8>>;
 #[derive(Debug, Clone)]
 pub struct Builder {
     arena: Arena,
+    possible_bit_masks: Vec<Option<Option<Vec<u8>>>>,
     assertions: Vec<Assertion>,
     assumptions: Vec<TermId>,
     command: Command,
@@ -35,6 +36,7 @@ impl Builder {
     pub fn new() -> Self {
         Self {
             arena: Arena::new(),
+            possible_bit_masks: Vec::new(),
             assertions: Vec::new(),
             assumptions: Vec::new(),
             command: Command::Solve,
@@ -922,9 +924,13 @@ impl Builder {
     }
 
     fn canonical_bv_add(&mut self, a: TermId, b: TermId, width: u32) -> Result<Option<TermId>> {
+        const MAX_CANONICAL_TERMS: usize = 256;
         let mut terms = Vec::new();
-        self.collect_bv_add(a, &mut terms)?;
-        self.collect_bv_add(b, &mut terms)?;
+        if !self.collect_bv_add(a, &mut terms, MAX_CANONICAL_TERMS)?
+            || !self.collect_bv_add(b, &mut terms, MAX_CANONICAL_TERMS)?
+        {
+            return Ok(None);
+        }
         let mut changed = terms.len() > 2;
         let mut constant = vec![0u8; bytes_for_width(width)?];
         let mut non_const = Vec::new();
@@ -974,9 +980,13 @@ impl Builder {
     }
 
     fn canonical_bv_mul(&mut self, a: TermId, b: TermId, width: u32) -> Result<Option<TermId>> {
+        const MAX_CANONICAL_TERMS: usize = 256;
         let mut terms = Vec::new();
-        self.collect_bv_mul(a, &mut terms)?;
-        self.collect_bv_mul(b, &mut terms)?;
+        if !self.collect_bv_mul(a, &mut terms, MAX_CANONICAL_TERMS)?
+            || !self.collect_bv_mul(b, &mut terms, MAX_CANONICAL_TERMS)?
+        {
+            return Ok(None);
+        }
         if terms.len() <= 2 {
             return Ok(None);
         }
@@ -1101,26 +1111,34 @@ impl Builder {
         }
     }
 
-    fn collect_bv_add(&self, id: TermId, out: &mut Vec<TermId>) -> Result<()> {
+    fn collect_bv_add(&self, id: TermId, out: &mut Vec<TermId>, limit: usize) -> Result<bool> {
+        if out.len() >= limit {
+            return Ok(false);
+        }
         match &self.arena.node(id)?.kind {
             NodeKind::BvAdd(a, b) => {
-                self.collect_bv_add(*a, out)?;
-                self.collect_bv_add(*b, out)?;
+                Ok(self.collect_bv_add(*a, out, limit)? && self.collect_bv_add(*b, out, limit)?)
             }
-            _ => out.push(id),
+            _ => {
+                out.push(id);
+                Ok(true)
+            }
         }
-        Ok(())
     }
 
-    fn collect_bv_mul(&self, id: TermId, out: &mut Vec<TermId>) -> Result<()> {
+    fn collect_bv_mul(&self, id: TermId, out: &mut Vec<TermId>, limit: usize) -> Result<bool> {
+        if out.len() >= limit {
+            return Ok(false);
+        }
         match &self.arena.node(id)?.kind {
             NodeKind::BvMul(a, b) => {
-                self.collect_bv_mul(*a, out)?;
-                self.collect_bv_mul(*b, out)?;
+                Ok(self.collect_bv_mul(*a, out, limit)? && self.collect_bv_mul(*b, out, limit)?)
             }
-            _ => out.push(id),
+            _ => {
+                out.push(id);
+                Ok(true)
+            }
         }
-        Ok(())
     }
 
     fn scaled_add_term(&self, term: TermId, width: u32) -> Result<(TermId, Vec<u8>)> {
@@ -1441,7 +1459,7 @@ impl Builder {
         })
     }
 
-    fn have_disjoint_possible_bits(&self, a: TermId, b: TermId, width: u32) -> Result<bool> {
+    fn have_disjoint_possible_bits(&mut self, a: TermId, b: TermId, width: u32) -> Result<bool> {
         const MAX_MASK_WIDTH: u32 = 4096;
         if width > MAX_MASK_WIDTH {
             return Ok(false);
@@ -1459,16 +1477,24 @@ impl Builder {
     }
 
     fn possible_bit_mask_bytes(
-        &self,
+        &mut self,
         term: TermId,
         width: u32,
         depth: usize,
     ) -> Result<Option<Vec<u8>>> {
-        if width > 4096 || depth > 64 {
+        if width > 4096 {
+            return Ok(None);
+        }
+        let term_index = term.index();
+        if let Some(Some(cached)) = self.possible_bit_masks.get(term_index) {
+            return Ok(cached.clone());
+        }
+        if depth > 512 {
             return Ok(None);
         }
         let byte_len = bytes_for_width(width)?;
-        Ok(match &self.arena.node(term)?.kind {
+        let kind = self.arena.node(term)?.kind.clone();
+        let computed = match &kind {
             NodeKind::BvConst {
                 width: actual_width,
                 bytes,
@@ -1569,7 +1595,12 @@ impl Builder {
             },
             NodeKind::BvIte { .. } => None,
             _ => None,
-        })
+        };
+        if self.possible_bit_masks.len() <= term_index {
+            self.possible_bit_masks.resize(self.arena.len(), None);
+        }
+        self.possible_bit_masks[term_index] = Some(computed.clone());
+        Ok(computed)
     }
 
     fn shifted_same_add_parts(&self, a: TermId, b: TermId) -> Result<Option<(TermId, TermId)>> {

@@ -1,8 +1,10 @@
 #![cfg(feature = "wire")]
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use crate::builder::Builder;
+use crate::config::CancellationToken;
 use crate::error::{Error, Result};
 use crate::ir::TermId;
 use crate::model::{Model, ScalarValue as QScalarValue};
@@ -14,6 +16,15 @@ use bv_wire::raw::{
 };
 
 pub fn query_from_wire(request: &BinaryRequest) -> Result<Query> {
+    query_from_wire_with_limits(request, None, None)
+}
+
+pub fn query_from_wire_with_limits(
+    request: &BinaryRequest,
+    deadline: Option<Instant>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Query> {
+    check_wire_limits(deadline, cancellation)?;
     let expr = request
         .expression_view()
         .map_err(|err| Error::invalid("bv-wire expression", err.to_string()))?;
@@ -23,6 +34,9 @@ pub fn query_from_wire(request: &BinaryRequest) -> Result<Query> {
     let mut bool_vars = HashMap::<String, TermId>::new();
 
     for index in 0..expr.node_count() {
+        if index % 256 == 0 {
+            check_wire_limits(deadline, cancellation)?;
+        }
         let node = expr
             .node(index)
             .map_err(|err| Error::invalid("bv-wire node", err.to_string()))?;
@@ -267,7 +281,11 @@ pub fn query_from_wire(request: &BinaryRequest) -> Result<Query> {
         }
     }
 
+    check_wire_limits(deadline, cancellation)?;
     for (index, root) in request.assertion_roots.iter().enumerate() {
+        if index % 256 == 0 {
+            check_wire_limits(deadline, cancellation)?;
+        }
         let term = term_for_ref(&terms, *root)?;
         if index < request.named_assertion_refs.len() {
             let name = expr
@@ -278,11 +296,27 @@ pub fn query_from_wire(request: &BinaryRequest) -> Result<Query> {
             builder.assert(term)?;
         }
     }
-    for root in &request.assumption_roots {
+    for (index, root) in request.assumption_roots.iter().enumerate() {
+        if index % 256 == 0 {
+            check_wire_limits(deadline, cancellation)?;
+        }
         builder.assume(term_for_ref(&terms, *root)?)?;
     }
 
     builder.finish()
+}
+
+fn check_wire_limits(
+    deadline: Option<Instant>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<()> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(Error::Timeout);
+    }
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(Error::Timeout);
+    }
+    Ok(())
 }
 
 pub fn model_to_wire(model: &Model) -> Result<ModelBlock> {

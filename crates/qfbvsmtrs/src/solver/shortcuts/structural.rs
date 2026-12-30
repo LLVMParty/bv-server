@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::Result;
 use crate::ir::{NodeKind, Sort, TermId};
@@ -114,8 +114,15 @@ pub(in crate::solver) fn has_structural_definition_contradiction(query: &Query) 
     let mut definitions = HashMap::<TermId, Option<BvDefinition>>::new();
     let mut union = TermUnion::default();
     let mut disequalities = Vec::new();
+    let mut visited = HashSet::new();
     for assertion in &query.assertions {
-        collect_structural_definitions(query, assertion.root, &mut definitions, &mut union)?;
+        collect_structural_definitions(
+            query,
+            assertion.root,
+            &mut definitions,
+            &mut union,
+            &mut visited,
+        )?;
         collect_bv_equalities_and_disequalities(
             query,
             assertion.root,
@@ -169,6 +176,7 @@ fn collect_structural_definitions(
     term: TermId,
     definitions: &mut HashMap<TermId, Option<BvDefinition>>,
     union: &mut TermUnion,
+    visited: &mut HashSet<TermId>,
 ) -> Result<()> {
     match &query.arena.node(term)?.kind {
         NodeKind::BvEq(a, b) => {
@@ -182,13 +190,13 @@ fn collect_structural_definitions(
         NodeKind::BoolEq(a, b) if bool_var_term(query, *a)? && bool_var_term(query, *b)? => {
             union.union(*a, *b);
         }
-        NodeKind::BoolAnd(a, b) => {
-            collect_structural_definitions(query, *a, definitions, union)?;
-            collect_structural_definitions(query, *b, definitions, union)?;
+        NodeKind::BoolAnd(a, b) if visited.insert(term) => {
+            collect_structural_definitions(query, *a, definitions, union, visited)?;
+            collect_structural_definitions(query, *b, definitions, union, visited)?;
         }
         NodeKind::BoolIte { .. } => {
             let mut assignments = HashMap::new();
-            collect_implied_bv_assignments(query, term, &mut assignments)?;
+            collect_implied_bv_assignments(query, term, &mut assignments, &mut HashSet::new())?;
             for (var, definition) in assignments {
                 record_structural_definition(query, var, definition, definitions)?;
             }
@@ -215,6 +223,7 @@ fn collect_implied_bv_assignments(
     query: &Query,
     term: TermId,
     out: &mut HashMap<TermId, BvDefinition>,
+    visited: &mut HashSet<TermId>,
 ) -> Result<()> {
     match &query.arena.node(term)?.kind {
         NodeKind::BvEq(a, b) => {
@@ -224,19 +233,32 @@ fn collect_implied_bv_assignments(
                 out.entry(*b).or_insert(BvDefinition::Term(*a));
             }
         }
-        NodeKind::BoolAnd(a, b) => {
-            collect_implied_bv_assignments(query, *a, out)?;
-            collect_implied_bv_assignments(query, *b, out)?;
+        NodeKind::BoolAnd(a, b) if visited.insert(term) => {
+            collect_implied_bv_assignments(query, *a, out, visited)?;
+            collect_implied_bv_assignments(query, *b, out, visited)?;
         }
         NodeKind::BoolIte {
             cond,
             then_value,
             else_value,
         } => {
+            if !visited.insert(term) {
+                return Ok(());
+            }
             let mut then_assignments = HashMap::new();
             let mut else_assignments = HashMap::new();
-            collect_implied_bv_assignments(query, *then_value, &mut then_assignments)?;
-            collect_implied_bv_assignments(query, *else_value, &mut else_assignments)?;
+            collect_implied_bv_assignments(
+                query,
+                *then_value,
+                &mut then_assignments,
+                &mut HashSet::new(),
+            )?;
+            collect_implied_bv_assignments(
+                query,
+                *else_value,
+                &mut else_assignments,
+                &mut HashSet::new(),
+            )?;
             for (var, then_definition) in then_assignments {
                 let Some(else_definition) = else_assignments.get(&var).cloned() else {
                     continue;

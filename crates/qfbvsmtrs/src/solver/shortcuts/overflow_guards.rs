@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::error::Result;
 use crate::ir::{NodeKind, Sort, TermId};
 use crate::query::Query;
@@ -148,8 +150,16 @@ fn has_signed_division_overflow_guard(
     y: TermId,
     width: u32,
 ) -> Result<bool> {
+    let mut visited = HashSet::new();
     for assertion in &query.assertions {
-        if contains_signed_division_overflow_guard(query, assertion.root, x, y, width)? {
+        if contains_signed_division_overflow_guard(
+            query,
+            assertion.root,
+            x,
+            y,
+            width,
+            &mut visited,
+        )? {
             return Ok(true);
         }
     }
@@ -162,15 +172,21 @@ fn contains_signed_division_overflow_guard(
     x: TermId,
     y: TermId,
     width: u32,
+    visited: &mut HashSet<TermId>,
 ) -> Result<bool> {
     match &query.arena.node(term)?.kind {
         NodeKind::BoolNot(child) => {
             is_signed_division_overflow_conjunction(query, *child, x, y, width)
         }
-        NodeKind::BoolAnd(a, b) | NodeKind::BoolOr(a, b) => Ok(
-            contains_signed_division_overflow_guard(query, *a, x, y, width)?
-                || contains_signed_division_overflow_guard(query, *b, x, y, width)?,
-        ),
+        NodeKind::BoolAnd(a, b) | NodeKind::BoolOr(a, b) => {
+            if !visited.insert(term) {
+                return Ok(false);
+            }
+            Ok(
+                contains_signed_division_overflow_guard(query, *a, x, y, width, visited)?
+                    || contains_signed_division_overflow_guard(query, *b, x, y, width, visited)?,
+            )
+        }
         _ => Ok(false),
     }
 }

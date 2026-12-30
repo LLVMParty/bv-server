@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::error::Result;
 use crate::ir::{NodeKind, Sort, TermId};
 use crate::query::Query;
@@ -75,10 +77,21 @@ pub(super) fn collect_bool_and_conjuncts(
     term: TermId,
     out: &mut Vec<TermId>,
 ) -> Result<()> {
+    collect_bool_and_conjuncts_inner(query, term, out, &mut HashSet::new())
+}
+
+fn collect_bool_and_conjuncts_inner(
+    query: &Query,
+    term: TermId,
+    out: &mut Vec<TermId>,
+    visited: &mut HashSet<TermId>,
+) -> Result<()> {
     match &query.arena.node(term)?.kind {
         NodeKind::BoolAnd(a, b) => {
-            collect_bool_and_conjuncts(query, *a, out)?;
-            collect_bool_and_conjuncts(query, *b, out)?;
+            if visited.insert(term) {
+                collect_bool_and_conjuncts_inner(query, *a, out, visited)?;
+                collect_bool_and_conjuncts_inner(query, *b, out, visited)?;
+            }
         }
         _ => out.push(term),
     }

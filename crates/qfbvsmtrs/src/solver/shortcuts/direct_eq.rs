@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::error::Result;
 use crate::ir::{NodeKind, TermId};
 use crate::query::Query;
@@ -10,12 +12,14 @@ pub(super) fn has_direct_equality_disequality_contradiction(query: &Query) -> Re
     }
     let mut equalities = Vec::new();
     let mut disequalities = Vec::new();
+    let mut visited = HashSet::new();
     for assertion in &query.assertions {
         collect_direct_equalities_and_disequalities(
             query,
             assertion.root,
             &mut equalities,
             &mut disequalities,
+            &mut visited,
         )?;
     }
     if equalities.is_empty() || disequalities.is_empty() || equalities.len() > 100_000 {
@@ -35,6 +39,7 @@ fn collect_direct_equalities_and_disequalities(
     term: TermId,
     equalities: &mut Vec<(TermId, TermId)>,
     disequalities: &mut Vec<(TermId, TermId)>,
+    visited: &mut HashSet<TermId>,
 ) -> Result<()> {
     match &query.arena.node(term)?.kind {
         NodeKind::BvEq(a, b) | NodeKind::BoolEq(a, b) => equalities.push((*a, *b)),
@@ -42,9 +47,21 @@ fn collect_direct_equalities_and_disequalities(
             NodeKind::BvEq(a, b) | NodeKind::BoolEq(a, b) => disequalities.push((*a, *b)),
             _ => {}
         },
-        NodeKind::BoolAnd(a, b) => {
-            collect_direct_equalities_and_disequalities(query, *a, equalities, disequalities)?;
-            collect_direct_equalities_and_disequalities(query, *b, equalities, disequalities)?;
+        NodeKind::BoolAnd(a, b) if visited.insert(term) => {
+            collect_direct_equalities_and_disequalities(
+                query,
+                *a,
+                equalities,
+                disequalities,
+                visited,
+            )?;
+            collect_direct_equalities_and_disequalities(
+                query,
+                *b,
+                equalities,
+                disequalities,
+                visited,
+            )?;
         }
         _ => {}
     }

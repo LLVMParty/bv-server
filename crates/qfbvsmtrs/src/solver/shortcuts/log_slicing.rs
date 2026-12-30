@@ -1351,6 +1351,10 @@ pub(super) fn collect_bv_xor_terms(
     term: TermId,
     out: &mut Vec<TermId>,
 ) -> Result<()> {
+    const MAX_BV_XOR_LEAVES: usize = 4097;
+    if out.len() >= MAX_BV_XOR_LEAVES {
+        return Ok(());
+    }
     match &query.arena.node(term)?.kind {
         NodeKind::BvXor(a, b) => {
             collect_bv_xor_terms(query, *a, out)?;
@@ -1412,6 +1416,10 @@ fn is_log_slicing_carry(
 }
 
 fn collect_bv_or_terms(query: &Query, term: TermId, out: &mut Vec<TermId>) -> Result<()> {
+    const MAX_BV_OR_LEAVES: usize = 8;
+    if out.len() >= MAX_BV_OR_LEAVES {
+        return Ok(());
+    }
     match &query.arena.node(term)?.kind {
         NodeKind::BvOr(a, b) => {
             collect_bv_or_terms(query, *a, out)?;

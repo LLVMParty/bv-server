@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::Result;
 use crate::ir::{NodeKind, TermId};
@@ -70,10 +70,21 @@ pub(in crate::solver) fn collect_bool_or_leaves(
     term: TermId,
     out: &mut Vec<TermId>,
 ) -> Result<()> {
+    collect_bool_or_leaves_inner(query, term, out, &mut HashSet::new())
+}
+
+fn collect_bool_or_leaves_inner(
+    query: &Query,
+    term: TermId,
+    out: &mut Vec<TermId>,
+    visited: &mut HashSet<TermId>,
+) -> Result<()> {
     match &query.arena.node(term)?.kind {
         NodeKind::BoolOr(a, b) => {
-            collect_bool_or_leaves(query, *a, out)?;
-            collect_bool_or_leaves(query, *b, out)?;
+            if visited.insert(term) {
+                collect_bool_or_leaves_inner(query, *a, out, visited)?;
+                collect_bool_or_leaves_inner(query, *b, out, visited)?;
+            }
         }
         _ => out.push(term),
     }
@@ -86,6 +97,16 @@ pub(in crate::solver) fn collect_bv_equalities_and_disequalities(
     equalities: &mut Vec<(TermId, TermId)>,
     disequalities: &mut Vec<(TermId, TermId)>,
 ) -> Result<()> {
+    collect_bv_eq_diseq_inner(query, term, equalities, disequalities, &mut HashSet::new())
+}
+
+fn collect_bv_eq_diseq_inner(
+    query: &Query,
+    term: TermId,
+    equalities: &mut Vec<(TermId, TermId)>,
+    disequalities: &mut Vec<(TermId, TermId)>,
+    visited: &mut HashSet<TermId>,
+) -> Result<()> {
     match &query.arena.node(term)?.kind {
         NodeKind::BvEq(a, b) => equalities.push((*a, *b)),
         NodeKind::BoolNot(child) => {
@@ -93,9 +114,9 @@ pub(in crate::solver) fn collect_bv_equalities_and_disequalities(
                 disequalities.push((*a, *b));
             }
         }
-        NodeKind::BoolAnd(a, b) => {
-            collect_bv_equalities_and_disequalities(query, *a, equalities, disequalities)?;
-            collect_bv_equalities_and_disequalities(query, *b, equalities, disequalities)?;
+        NodeKind::BoolAnd(a, b) if visited.insert(term) => {
+            collect_bv_eq_diseq_inner(query, *a, equalities, disequalities, visited)?;
+            collect_bv_eq_diseq_inner(query, *b, equalities, disequalities, visited)?;
         }
         _ => {}
     }

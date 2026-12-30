@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::Result;
 use crate::ir::{NodeKind, Sort, TermId};
@@ -8,8 +8,9 @@ use super::is_one_bv_const;
 
 pub(in crate::solver) fn has_unsigned_successor_contradiction(query: &Query) -> Result<bool> {
     let mut strict = Vec::new();
+    let mut visited = HashSet::new();
     for assertion in &query.assertions {
-        collect_unsigned_strict_less(query, assertion.root, &mut strict)?;
+        collect_unsigned_strict_less(query, assertion.root, &mut strict, &mut visited)?;
     }
     for &(x, y) in &strict {
         if strict.iter().any(|&(left, right)| {
@@ -57,12 +58,13 @@ fn collect_unsigned_strict_less(
     query: &Query,
     term: TermId,
     out: &mut Vec<(TermId, TermId)>,
+    visited: &mut HashSet<TermId>,
 ) -> Result<()> {
     match &query.arena.node(term)?.kind {
         NodeKind::BvUlt(a, b) => out.push((*a, *b)),
-        NodeKind::BoolAnd(a, b) => {
-            collect_unsigned_strict_less(query, *a, out)?;
-            collect_unsigned_strict_less(query, *b, out)?;
+        NodeKind::BoolAnd(a, b) if visited.insert(term) => {
+            collect_unsigned_strict_less(query, *a, out, visited)?;
+            collect_unsigned_strict_less(query, *b, out, visited)?;
         }
         _ => {}
     }
@@ -103,11 +105,20 @@ pub(super) fn collect_unsigned_less_or_equal(
     term: TermId,
     out: &mut Vec<(TermId, TermId)>,
 ) -> Result<()> {
+    collect_unsigned_le_inner(query, term, out, &mut HashSet::new())
+}
+
+fn collect_unsigned_le_inner(
+    query: &Query,
+    term: TermId,
+    out: &mut Vec<(TermId, TermId)>,
+    visited: &mut HashSet<TermId>,
+) -> Result<()> {
     match &query.arena.node(term)?.kind {
         NodeKind::BvUle(a, b) => out.push((*a, *b)),
-        NodeKind::BoolAnd(a, b) => {
-            collect_unsigned_less_or_equal(query, *a, out)?;
-            collect_unsigned_less_or_equal(query, *b, out)?;
+        NodeKind::BoolAnd(a, b) if visited.insert(term) => {
+            collect_unsigned_le_inner(query, *a, out, visited)?;
+            collect_unsigned_le_inner(query, *b, out, visited)?;
         }
         _ => {}
     }

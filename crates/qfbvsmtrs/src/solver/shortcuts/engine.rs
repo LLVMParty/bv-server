@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use crate::config::{Config, SatBackendKind, ShortcutMode};
 use crate::error::Result;
 use crate::query::Query;
@@ -142,13 +144,14 @@ pub(in crate::solver) fn try_solve(
     query: &Query,
     want_model: bool,
     config: &Config,
+    deadline: Option<Instant>,
 ) -> Result<Option<ShortcutHit>> {
     if config.shortcut_mode == ShortcutMode::Disabled {
         return Ok(None);
     }
 
     for pass in UNSAT_PASSES {
-        if config.is_cancelled() {
+        if config.is_cancelled() || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(None);
         }
         if (pass.run)(query)? {
@@ -166,7 +169,7 @@ pub(in crate::solver) fn try_solve(
         validate_sat_witnesses: config.shortcut_mode == ShortcutMode::ValidateSatWitnesses,
     };
     for pass in SAT_PASSES {
-        if config.is_cancelled() {
+        if config.is_cancelled() || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(None);
         }
         if (pass.run)(query, &context)? {

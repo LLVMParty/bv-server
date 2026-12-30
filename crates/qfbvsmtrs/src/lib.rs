@@ -36,4 +36,4 @@ pub use model::{Model, ModelEntry, ScalarValue};
 pub use query::{Assertion, Command, Query};
 pub use solver::{solve_query, SolveResult, SolveStatus, Solver};
 #[cfg(feature = "wire")]
-pub use wire::{model_to_wire, query_from_wire};
+pub use wire::{model_to_wire, query_from_wire, query_from_wire_with_limits};
